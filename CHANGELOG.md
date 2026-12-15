@@ -266,6 +266,8 @@
 
 - Check the native terminal module without opening a shell during MCP discovery. Give the same repair advice when a live terminal capture cannot load the module.
 
+- Check that the loaded Windows helper supports the JavaScript worker’s input channel and any required memory limit before marking it available in MCP.
+
 - Report missing Linux, macOS and Windows process helpers in MCP session status for JavaScript analysis and terminal capture. Saved comparisons and built-in readers remain usable.
 
 - Point JavaScript recovery refusals on unsupported hosts to the manual workflow for analyzing recovered modules. [#11750](https://github.com/morluto/rea/pull/11750). Thanks @ID-VerNe.

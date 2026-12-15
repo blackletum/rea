@@ -14,6 +14,7 @@ export const windowsInspectionDefaults = {
 
 export const windowsObservationAuthority = (
   options: {
+    readonly jobMemoryLimit?: true;
     readonly nativeUi?: true;
     readonly processSample?: true;
     readonly protocolStdin?: true;

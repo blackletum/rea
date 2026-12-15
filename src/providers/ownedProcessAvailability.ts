@@ -4,6 +4,8 @@ import {
 } from "../domain/analysisErrorBase.js";
 import type { HostPlatform } from "../platform/HostPlatform.js";
 import type { ArtifactResourceScope } from "../resources/index.js";
+import { javaScriptWorkerNeedsJobMemoryLimit } from "../process/JavaScriptWorkerMemoryLimit.js";
+import { windowsProcessControlFailure } from "../windows/WindowsOwnedProcess.js";
 import { inspectWindowsNativeReadiness } from "../process/WindowsAuthority.js";
 import { systemWindowsNativeAuthority } from "../windows/WindowsNativeLoader.js";
 import { AnalysisCapabilityUnavailableError } from "../domain/analysisErrorCore.js";
@@ -196,10 +198,27 @@ export const inspectOwnedProcessPrerequisites = async (
   operation: string,
 ): Promise<ProviderAvailability | undefined> => {
   if (host.platform === "win32") {
-    const readiness = inspectWindowsNativeReadiness(
-      host.platform,
-      systemWindowsNativeAuthority(host),
-    );
+    const loaded = systemWindowsNativeAuthority(host);
+    if (loaded.available) {
+      // Terminal capture is unavailable on Windows. The JavaScript parser
+      // always exchanges frames over stdin, even for a single source file.
+      const failure = windowsProcessControlFailure(loaded.authority, {
+        protocolStdin: true,
+        jobMemoryLimit: javaScriptWorkerNeedsJobMemoryLimit(),
+      });
+      if (failure === undefined) return undefined;
+      return {
+        status: "unavailable",
+        code: "runtime_missing",
+        reason: failure.message,
+        remediation: failure.remediationAction ?? failure.message,
+        diagnostics: {
+          stage: "ownership_preparation",
+          missing_control: failure.control,
+        },
+      };
+    }
+    const readiness = inspectWindowsNativeReadiness(host.platform, loaded);
     if (readiness.available) return undefined;
     return {
       status: "unavailable",

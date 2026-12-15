@@ -7,12 +7,14 @@ import { z } from "zod";
 import { expandToolAvailability } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
 import { sessionOutputSchemas } from "../../../src/contracts/toolOutputSchemaGroups.js";
 import * as ownership from "../../../src/process/ProcessOwnershipObservation.js";
+import * as workerMemory from "../../../src/process/JavaScriptWorkerMemoryLimit.js";
 import { PackagedDarwinHelperError } from "../../../src/process/packagedDarwinHelper.js";
 import { DarwinProcessOwnershipInspectionError } from "../../../src/process/DarwinProcessRunTokenReader.js";
 import * as terminal from "../../../src/process/capture/ProcessCaptureCapability.js";
 import * as windows from "../../../src/windows/WindowsNativeLoader.js";
 import { ok } from "../../../src/domain/result.js";
 import { createServer } from "../../../src/server/createServer.js";
+import { windowsObservationAuthority } from "../../fixtures/windowsNativeObservation.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
@@ -450,6 +452,55 @@ it("respects the native worker architecture on Windows even under a custom polic
     await harness.close();
   }
 });
+
+it.each([
+  ["Node.js", false, false, "owned protocol stdin"],
+  ["Node.js", true, false, undefined],
+  ["Bun", true, false, "Job Object memory limits"],
+  ["Bun", true, true, undefined],
+] as const)(
+  "checks Windows %s worker controls (stdin %s, memory limit %s)",
+  async (runtime, protocolStdin, jobMemoryLimit, missingControl) => {
+    const harness = await connect("win32", "x64", processOptions);
+    const authority = windowsObservationAuthority({
+      ...(protocolStdin ? { protocolStdin: true } : {}),
+      ...(jobMemoryLimit ? { jobMemoryLimit: true } : {}),
+    });
+    const needsJobMemoryLimit =
+      workerMemory.javaScriptWorkerNeedsJobMemoryLimit;
+    const memory = vi
+      .spyOn(workerMemory, "javaScriptWorkerNeedsJobMemoryLimit")
+      .mockImplementation(() =>
+        needsJobMemoryLimit({
+          platform: "win32",
+          versions:
+            runtime === "Bun"
+              ? { node: "24.22.1", bun: "1.4.2" }
+              : { node: "24.22.1" },
+        }),
+      );
+    const loader = vi
+      .spyOn(windows, "systemWindowsNativeAuthority")
+      .mockReturnValue({ available: true, authority });
+    try {
+      const entries = await harness.availability();
+      const worker = entries.find(
+        ({ name }) => name === "analyze_javascript_application",
+      );
+      expect(worker?.available).toBe(missingControl === undefined);
+      if (missingControl !== undefined)
+        expect(worker).toMatchObject({
+          reason: "provider_unavailable",
+          remediation: expect.stringContaining("Windows x64"),
+        });
+      expect(authority.call).not.toHaveBeenCalled();
+    } finally {
+      loader.mockRestore();
+      memory.mockRestore();
+      await harness.close();
+    }
+  },
+);
 
 it("reports a missing Windows x64 helper without claiming terminal capture", async () => {
   const harness = await connect("win32", "x64", processOptions);
