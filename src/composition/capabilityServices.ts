@@ -64,6 +64,8 @@ import { createWebRuntimeService } from "./webRuntime.js";
 import { createJavaScriptRecoveryProvider } from "./javascriptRecovery.js";
 import { wakaruHostSupported } from "../javascript/recovery/WakaruCommand.js";
 import { ArtifactResourceScope } from "../resources/index.js";
+import { inspectOwnedProcessPrerequisites } from "../providers/ownedProcessAvailability.js";
+import { processCaptureHostRefusal } from "../process/capture/ProcessCaptureCapability.js";
 import { createReverseEngineeringService } from "./reverseEngineering.js";
 import type {
   ReverseEngineeringService,
@@ -517,7 +519,28 @@ const modules = {
       },
     }),
   ),
-  artifactResources: service(() => new ArtifactResourceScope()),
+  artifactResources: service(
+    () => new ArtifactResourceScope(),
+    ({ platform, arch }, resources) => ({
+      probes: {
+        processPrerequisites: async (signal, tools) => {
+          const capture =
+            tools.capture && processCaptureHostRefusal(platform) === undefined;
+          if (!capture && !tools.javascript) return {};
+          const ownedProcessAvailability =
+            await inspectOwnedProcessPrerequisites(
+              { platform, architecture: arch },
+              resources,
+              signal,
+              "binary_session",
+            );
+          return ownedProcessAvailability === undefined
+            ? {}
+            : { ownedProcessAvailability };
+        },
+      },
+    }),
+  ),
   reverseEngineering: service(
     ({ providerEnvironment, options }) =>
       options.reverseEngineering ??
