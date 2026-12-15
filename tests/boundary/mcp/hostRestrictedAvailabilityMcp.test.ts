@@ -9,7 +9,9 @@ import { sessionOutputSchemas } from "../../../src/contracts/toolOutputSchemaGro
 import * as ownership from "../../../src/process/ProcessOwnershipObservation.js";
 import { PackagedDarwinHelperError } from "../../../src/process/packagedDarwinHelper.js";
 import { DarwinProcessOwnershipInspectionError } from "../../../src/process/DarwinProcessRunTokenReader.js";
+import * as terminal from "../../../src/process/capture/ProcessCaptureCapability.js";
 import * as windows from "../../../src/windows/WindowsNativeLoader.js";
+import { ok } from "../../../src/domain/result.js";
 import { createServer } from "../../../src/server/createServer.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
@@ -256,6 +258,10 @@ it.each([
     const prepare = vi
       .spyOn(ownership, "prepareProcessOwnershipInspection")
       .mockResolvedValue();
+    const spawn = vi.fn<typeof import("@lydell/node-pty").spawn>();
+    const pty = vi
+      .spyOn(terminal, "loadProcessCapturePty")
+      .mockResolvedValue(ok({ spawn }));
     try {
       const inventory = await harness.availability();
       expect(
@@ -271,6 +277,8 @@ it.each([
           reason: "unsupported_host",
           remediation: expect.stringContaining("Linux"),
         });
+      expect(pty).toHaveBeenCalledTimes(admitted ? 1 : 0);
+      expect(spawn).not.toHaveBeenCalled();
       const planned = await harness.call("capture_process_scenario", {
         executable: process.execPath,
         working_directory: harness.path("."),
@@ -282,6 +290,7 @@ it.each([
           error: { code: "capability_unavailable" },
         });
     } finally {
+      pty.mockRestore();
       prepare.mockRestore();
       await harness.close();
     }
@@ -317,6 +326,7 @@ it.each([
     const prepare = vi
       .spyOn(ownership, "prepareProcessOwnershipInspection")
       .mockRejectedValue(failure);
+    const pty = vi.spyOn(terminal, "loadProcessCapturePty");
     try {
       const entries = await harness.availability();
       expect(prepare).toHaveBeenCalledExactlyOnceWith(
@@ -336,12 +346,88 @@ it.each([
         expect(entries.find((entry) => entry.name === name)?.available).toBe(
           true,
         );
+      expect(pty).not.toHaveBeenCalled();
     } finally {
       prepare.mockRestore();
+      pty.mockRestore();
       await harness.close();
     }
   },
 );
+
+it("reports a missing native PTY in discovery and live capture while allowing dry runs", async () => {
+  const harness = await connect("linux", "x64", processOptions);
+  const prepare = vi
+    .spyOn(ownership.systemProcessOwnershipHost, "prepare")
+    .mockResolvedValue();
+  const processHost = ownership.systemProcessOwnershipHost;
+  const baseline =
+    processHost.captureBaseline === undefined
+      ? undefined
+      : vi.spyOn(processHost, "captureBaseline").mockResolvedValue([]);
+  const load = terminal.loadProcessCapturePty;
+  const pty = vi
+    .spyOn(terminal, "loadProcessCapturePty")
+    .mockImplementation(() =>
+      load(async () => {
+        throw Object.assign(new Error("native binary missing"), {
+          code: "MODULE_NOT_FOUND",
+        });
+      }),
+    );
+  try {
+    const entries = await harness.availability();
+    expect(
+      entries.find((entry) => entry.name === "capture_process_scenario"),
+    ).toMatchObject({
+      available: false,
+      reason: "provider_unavailable",
+      remediation: expect.stringContaining("optional dependencies"),
+    });
+    expect(
+      entries.find((entry) => entry.name === "analyze_javascript_application")
+        ?.available,
+    ).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    const arguments_ = {
+      executable: process.execPath,
+      arguments: ["-e", ""],
+      working_directory: harness.path("."),
+    };
+    await expect(
+      harness.call("capture_process_scenario", {
+        ...arguments_,
+        dry_run: true,
+      }),
+    ).resolves.not.toHaveProperty("error");
+    expect(pty).toHaveBeenCalledTimes(1);
+    await expect(
+      harness.call("capture_process_scenario", arguments_),
+    ).resolves.toMatchObject({
+      error: {
+        code: "capability_unavailable",
+        remediation: {
+          action: expect.stringContaining("optional dependencies"),
+        },
+        details: {
+          diagnostics: {
+            cleanup_report: {
+              terminal_renderer: { state: "not_required", reason: null },
+              owned_process_group: { state: "not_required", reason: null },
+              temporary_root: { state: "cleaned", reason: null },
+            },
+          },
+        },
+      },
+    });
+    expect(pty).toHaveBeenCalledTimes(2);
+  } finally {
+    pty.mockRestore();
+    baseline?.mockRestore();
+    prepare.mockRestore();
+    await harness.close();
+  }
+});
 
 it("respects the native worker architecture on Windows even under a custom policy", async () => {
   const harness = await connect("win32", "arm64", {
