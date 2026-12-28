@@ -16,7 +16,16 @@ import { parse } from "yaml";
 import { z } from "zod";
 
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { stepConditionValue } from "../../support/workflowSteps.js";
+import { scriptImportClosure } from "../../support/scriptImportClosure.js";
+import {
+  sparseCheckoutFiles,
+  trackedWorkflowFiles,
+} from "../../support/workflowGit.js";
+import {
+  packageScriptNames,
+  packageVerificationCommand,
+  stepConditionValue,
+} from "../../support/workflowSteps.js";
 
 const policyExpression = (expression: string) =>
   expression
@@ -97,7 +106,7 @@ const assertRetentionPolicy = (expression: string): void => {
 
 const repository = process.cwd();
 const actionPath = join(repository, ".github/actions/npm-cache/action.yml");
-const readAction = async () =>
+const readAction = async (path = actionPath) =>
   z
     .object({
       inputs: z
@@ -120,7 +129,7 @@ const readAction = async () =>
         ),
       }),
     })
-    .parse(parse(await readFile(actionPath, "utf8")));
+    .parse(parse(await readFile(path, "utf8")));
 
 const readWorkflows = async () => {
   const directory = join(repository, ".github/workflows");
@@ -180,8 +189,6 @@ async function verifyPrefixedHashFiles(
   const keyExpressions = [
     retentionEnv.CACHE_KEEP_KEY,
     retentionEnv.CACHE_DEEP_KEEP_KEY,
-    retentionEnv.CACHE_KNIP_KEEP_KEY,
-    retentionEnv.CACHE_KNIP_ARM64_KEEP_KEY,
   ];
   let targetHash: string | undefined;
   for (const expression of keyExpressions) {
@@ -214,14 +221,7 @@ async function verifyPrefixedHashFiles(
   return targetHash!;
 }
 
-const retentionKeyFiles = [
-  ".npmrc",
-  ".nvmrc",
-  "knip.json",
-  "package-lock.json",
-  "package.json",
-  "tsconfig.json",
-];
+const retentionKeyFiles = [".npmrc", ".nvmrc", "package-lock.json"];
 
 async function stageRetentionInputs(
   run: string,
@@ -319,8 +319,8 @@ async function stageRetentionInputs(
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-  expect(() => stage(targetSha + ":tsconfig.json")).toThrow(
-    /did not match its Git object: tsconfig.json/u,
+  expect(() => stage(targetSha + ":package-lock.json")).toThrow(
+    /did not match its Git object: package-lock.json/u,
   );
   for (const name of ["trusted-retention", "triggering-source"])
     await expect(access(join(workspace, name))).rejects.toMatchObject({
@@ -699,6 +699,25 @@ printf '%s\n' 'C:\Users\runner with spaces\AppData\Local\npm-cache'
   });
 });
 
+it("reports a cache hit only for an exact match of the selected cache", async () => {
+  const action = await readAction();
+  const hit = z.string().parse(action.outputs["cache-hit"]?.value);
+  const caches = action.runs.steps.filter((step) =>
+    step.uses?.startsWith("actions/cache"),
+  );
+  for (const selected of caches) {
+    for (const value of ["true", "false", ""]) {
+      const steps = Object.fromEntries(
+        caches.map((step) => [
+          z.string().parse(step.id),
+          { outputs: { "cache-hit": step === selected ? value : "" } },
+        ]),
+      );
+      expect(evaluatePolicy(hit, { steps })).toBe(value === "true");
+    }
+  }
+});
+
 it("keeps npm audits on the build and shards on other platforms", () => {
   const ci = workflows.find(({ file }) => file === "ci.yml")?.workflow;
   const jobs = ci?.jobs;
@@ -736,9 +755,22 @@ it("keeps npm audits on the build and shards on other platforms", () => {
 const expectSnapshotPolicy = (
   job: string,
   id: string,
-  conditions: { restore: unknown; check: unknown; save: unknown },
+  conditions: {
+    restore: unknown;
+    context: unknown;
+    check: unknown;
+    stage: unknown;
+    save: unknown;
+  },
 ) => {
+  const stage = z.string().parse(conditions.stage);
   const save = z.string().parse(conditions.save);
+  for (const outcome of ["success", "failure", "skipped"]) {
+    const steps = { "stage-static": { outcome } };
+    expect(evaluatePolicy(save, { steps, success: () => true })).toBe(
+      outcome === "success",
+    );
+  }
   for (const [tier, code] of [
     ["full", true],
     ["fast", true],
@@ -747,46 +779,49 @@ const expectSnapshotPolicy = (
   ] as const) {
     if (job === "static-deep" && tier !== "full") continue;
     const needs = { changes: { outputs: { tier, code: String(code) } } };
-    for (const step of ["restore", "check"] as const) {
+    for (const step of ["restore", "context", "check"] as const) {
       const condition = z.string().parse(conditions[step] ?? "true");
       expect(
         evaluatePolicy(condition, { needs, success: () => true }),
         `${step} with tier=${tier}, code=${code}`,
       ).toBe(code);
     }
-    for (const [success, allowed] of [
-      [true, true],
-      [false, true],
-      [true, false],
+    for (const [success, allowed, recorded] of [
+      [true, true, true],
+      [false, true, true],
+      [true, false, true],
+      [true, true, false],
     ] as const) {
       for (const hit of ["", "false", "true"]) {
         expect(
-          evaluatePolicy(save, {
+          evaluatePolicy(stage, {
             success: () => success,
             needs,
             steps: {
               "npm-cache": { outputs: { "can-save": String(allowed) } },
+              "static-context": {
+                outcome: !code ? "skipped" : recorded ? "success" : "failure",
+              },
               [id]: { outputs: { "cache-hit": hit } },
             },
           }),
-          `save with tier=${tier}, code=${code}, success=${success}, allowed=${allowed}, hit=${JSON.stringify(hit)}`,
-        ).toBe(code && success && allowed && hit !== "true");
+          `stage with tier=${tier}, code=${code}, success=${success}, allowed=${allowed}, recorded=${recorded}, hit=${JSON.stringify(hit)}`,
+        ).toBe(code && success && allowed && recorded && hit !== "true");
       }
     }
   }
 };
 
 it.each([
-  ["static", "static-cache", "npm run check:ci:fast"],
-  ["static-deep", "static-cache", "npm run check:ci:deep:job"],
-  ["build", "knip-cache", "node scripts/run-turbo.mjs run knip"],
+  ["static", "npm run check:ci:fast"],
+  ["static-deep", "npm run check:ci:deep:job"],
 ] as const)(
   "shares static task snapshots in %s only after successful validation",
-  (job, id, command) => {
+  (job, command) => {
+    const id = "static-cache";
     const ci = workflows.find(({ file }) => file === "ci.yml");
     const steps = ci?.workflow.jobs?.[job]?.steps ?? [];
-    const path =
-      id === "knip-cache" ? "node_modules/.cache/knip" : ".turbo/cache/";
+    const path = ".cache/ci-build-cache/";
     const restore = steps.find((step) => step.id === id);
     if (!restore) throw new Error(`Missing ${id} restore in ${job}`);
     expect(restore.uses).toMatch(/^actions\/cache\/restore@/u);
@@ -810,26 +845,63 @@ it.each([
     ).toBe("npm-cache");
 
     const check = steps.findIndex((step) => step.run === command);
-    expect(check).toBeGreaterThan(steps.indexOf(restore));
-    expect(check).toBeLessThan(steps.indexOf(save));
+    const hydrate = steps[steps.indexOf(restore) + 1];
+    expect(hydrate?.if).toBe(
+      "steps.static-cache.outputs.cache-matched-key != ''",
+    );
+    expect(hydrate?.run).toContain(`cp -R ${path}. .turbo/cache/`);
+    const context = steps.findIndex((step) => step.id === "static-context");
+    expect(context).toBeGreaterThan(steps.indexOf(restore) + 1);
+    expect(check).toBeGreaterThan(context);
+    const stage = steps.findIndex((step) => step.id === "stage-static");
+    expect(stage).toBeGreaterThan(check);
+    expect(stage).toBeLessThan(steps.indexOf(save));
+    expect(steps[stage]).toMatchObject({
+      "continue-on-error": true,
+      run: "node scripts/ci/portable-build-cache.mjs static .cache/static-checks/static-task-context.json",
+    });
     expect(steps[check]?.["continue-on-error"] ?? false).toBe(false);
     expectSnapshotPolicy(job, id, {
       restore: restore.if,
+      context: steps[context]?.if,
       check: steps[check]?.if,
+      stage: steps[stage]?.if,
       save: save.if,
     });
-    if (job === "build") {
-      const prepare = steps.findIndex(
-        (step) => step.run === "npm run test:prepare",
-      );
-      expect(prepare).toBeGreaterThanOrEqual(0);
-      expect(prepare).toBeLessThan(check);
-    }
     expect(
       steps.find((step) => step.run === "node scripts/ci/cache-retention.mjs"),
     ).toBeUndefined();
   },
 );
+
+it("checks unused code after preparing the build without transferring Knip metadata", () => {
+  const ci = workflows.find(({ file }) => file === "ci.yml");
+  const steps = ci?.workflow.jobs?.build?.steps ?? [];
+  const prepare = steps.findIndex(
+    (step) => step.run === "node --run test:prepare",
+  );
+  const check = steps.findIndex(
+    (step) => step.run === "node scripts/run-turbo.mjs run knip",
+  );
+  expect(prepare).toBeGreaterThanOrEqual(0);
+  expect(check).toBeGreaterThan(prepare);
+  expect(steps[check]?.["continue-on-error"] ?? false).toBe(false);
+  const condition = z.string().parse(steps[check]?.if);
+  for (const tier of ["fast", "warm", "full"]) {
+    for (const code of [true, false]) {
+      const needs = { changes: { outputs: { tier, code: String(code) } } };
+      expect(evaluatePolicy(condition, { needs, success: () => true })).toBe(
+        code,
+      );
+    }
+  }
+  expect(
+    steps.some((step) => step.with?.path === "node_modules/.cache/knip"),
+  ).toBe(false);
+  expect(
+    steps.some((step) => step.run === "node scripts/ci/cache-retention.mjs"),
+  ).toBe(false);
+});
 
 it("deletes superseded caches only from the trusted follow-up workflow", async () => {
   const workflow = z
@@ -849,6 +921,7 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
         z.object({
           if: z.string(),
           "runs-on": z.literal("ubuntu-latest"),
+          permissions: z.record(z.string(), z.string()).optional(),
           steps: z.array(z.record(z.string(), z.unknown())),
         }),
       ),
@@ -858,11 +931,12 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
     );
   expect(workflow.on.workflow_call).toBeUndefined();
   expect(workflow.on.pull_request).toBeUndefined();
-  expect(workflow.permissions).toEqual({
+  expect(workflow.permissions).toEqual({ contents: "read" });
+  const job = workflow.jobs.retain;
+  expect(job?.permissions).toEqual({
     contents: "read",
     actions: "write",
   });
-  const job = workflow.jobs.retain;
   assertRetentionPolicy(z.string().parse(job?.if));
   const steps = job?.steps ?? [];
   expect(steps.some((step) => step.run === "npm ci")).toBe(false);
@@ -921,7 +995,6 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
   }
   const staticSteps = ci.jobs?.static?.steps ?? [];
   const deepSteps = ci.jobs?.["static-deep"]?.steps ?? [];
-  const buildSteps = ci.jobs?.build?.steps ?? [];
   const publishedKey = (steps: typeof deepSteps, id: string) =>
     z
       .string()
@@ -932,7 +1005,6 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
       );
   const savedOnThisRun = "${{ github.event.workflow_run.head_sha }}";
   const deepPrefix = "rea-static-deep-v1-${{ runner.os }}-${{ runner.arch }}-";
-  const knipPrefix = "knip-meta-v2-${{ runner.os }}-${{ runner.arch }}-";
   const targetSourceKey = (steps: typeof deepSteps, id: string) =>
     publishedKey(steps, id)
       .replaceAll("${{ github.sha }}", savedOnThisRun)
@@ -955,29 +1027,12 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
   expect(publishedKey(deepSteps, "static-cache").startsWith(deepPrefix)).toBe(
     true,
   );
-  expect(retentionEnv.CACHE_KNIP_PREFIX).toBe(knipPrefix);
-  const knipKey = targetSourceKey(buildSteps, "knip-cache");
-  expect(retentionEnv.CACHE_KNIP_KEEP_KEY).toBe(knipKey);
-  expect(retentionEnv.CACHE_KNIP_ARM64_PREFIX).toBe(
-    knipPrefix.replace("${{ runner.arch }}", "ARM64"),
-  );
-  expect(retentionEnv.CACHE_KNIP_ARM64_KEEP_KEY).toBe(
-    knipKey.replace("${{ runner.arch }}", "ARM64"),
-  );
-  expect(publishedKey(buildSteps, "knip-cache").startsWith(knipPrefix)).toBe(
-    true,
-  );
-  const toolchain = "hashFiles('.nvmrc', '.npmrc', 'package-lock.json')";
-  for (const [steps, id, inputs] of [
-    [staticSteps, "static-cache", toolchain],
-    [deepSteps, "static-cache", toolchain],
-    [
-      buildSteps,
-      "knip-cache",
-      "hashFiles('knip.json', 'tsconfig.json', 'package.json', 'package-lock.json')",
-    ],
-  ] as const) {
-    const key = publishedKey(steps, id);
+  expect(
+    Object.keys(retentionEnv).some((key) => key.startsWith("CACHE_KNIP")),
+  ).toBe(false);
+  const inputs = "hashFiles('.nvmrc', '.npmrc', 'package-lock.json')";
+  for (const steps of [staticSteps, deepSteps]) {
+    const key = publishedKey(steps, "static-cache");
     expect(key).toContain(inputs);
     expect(key.endsWith("${{ github.sha }}")).toBe(true);
   }
@@ -985,16 +1040,122 @@ it("deletes superseded caches only from the trusted follow-up workflow", async (
     "runs-on",
     "ubuntu-24.04-arm",
   );
-  const windowsNativeSteps = ci.jobs?.["windows-native-build"]?.steps ?? [];
-  const windowsNativeKey = windowsNativeSteps.find(
-    (step) => step.id === "windows-native-key",
-  );
-  expect(String(windowsNativeKey?.run)).toContain("ImageOS");
-  expect(String(windowsNativeKey?.run)).toContain("ImageVersion");
-  expect(String(windowsNativeKey?.run)).toContain("date -u +%Y-%m-%d");
 });
 
-it("publishes verified Windows artifacts under unique names used by downstream jobs", () => {
+it("keys Windows native builds on their package inputs and the 23:23 UTC sweep", async () => {
+  const ci = workflows.find(({ file }) => file === "ci.yml")?.workflow;
+  const steps = ci?.jobs?.["windows-native-build"]?.steps;
+  const run = z
+    .string()
+    .parse(steps?.find((step) => step.id === "windows-native-key")?.run);
+  const root = await createTestTempDirectory("rea-windows-cache-key-");
+  const output = join(root, "output");
+  const scripts = {
+    "build:windows-native": "node scripts/build-windows-native.mjs",
+    "verify:windows-native:artifact":
+      "node scripts/verify-windows-native-artifact.mjs",
+    lint: "first",
+  };
+  const manifest = { version: "1.0.0", scripts };
+  const key = async (
+    instant: string,
+    overrides: NodeJS.ProcessEnv = {},
+    pkg: unknown = manifest,
+  ) => {
+    await writeFile(join(root, "package.json"), JSON.stringify(pkg));
+    await writeFile(output, "");
+    const clock = 'date() { test "$*" = "-u +%s" && echo "$TEST_EPOCH"; }';
+    execFileSync("bash", ["-euo", "pipefail", "-c", `${clock}\n${run}`], {
+      cwd: root,
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: output,
+        TEST_EPOCH: String(Date.parse(instant) / 1000),
+        RUNNER_OS: "Linux",
+        RUNNER_ARCH: "ARM64",
+        ImageOS: "ubuntu",
+        ImageVersion: "1",
+        SOURCE_HASH: "source",
+        ...overrides,
+      },
+    });
+    return (await readFile(output, "utf8")).trim();
+  };
+  const sweep = "2026-12-31T23:23:00Z";
+  const current = await key(sweep);
+  expect(current).toMatch(
+    /^key=rea-windows-native-v5-Linux-ARM64-ubuntu-1-\d+-source-[0-9a-f]{64}$/u,
+  );
+  expect(await key("2026-12-31T23:22:59Z")).not.toBe(current);
+  expect(await key("2027-01-01T00:00:00Z")).toBe(current);
+  expect(await key("2027-01-01T23:22:59Z")).toBe(current);
+  expect(await key("2027-01-01T23:23:00Z")).not.toBe(current);
+  for (const input of ["ImageOS", "ImageVersion", "SOURCE_HASH"])
+    expect(await key(sweep, { [input]: "changed" })).not.toBe(current);
+  expect(await key(sweep, {}, { ...manifest, version: "1.0.1" })).not.toBe(
+    current,
+  );
+  const withScript = (changes: Record<string, string>) =>
+    key(sweep, {}, { ...manifest, scripts: { ...scripts, ...changes } });
+  expect(await withScript({ lint: "second" })).toBe(current);
+  for (const name of [
+    "prebuild:windows-native",
+    "build:windows-native",
+    "postbuild:windows-native",
+    "verify:windows-native:artifact",
+  ]) {
+    const custom = { [name]: "npm run lint" };
+    const indirect = await withScript(custom);
+    expect(indirect).not.toBe(current);
+    expect(await withScript({ ...custom, lint: "second" })).not.toBe(indirect);
+  }
+});
+
+it("stages only the current build plan once for a cross-run cache miss", async () => {
+  const action = await readAction(
+    join(repository, ".github/actions/portable-build-cache/action.yml"),
+  );
+  const caches = action.runs.steps.filter((step) =>
+    step.uses?.startsWith("actions/cache"),
+  );
+  expect(caches.map((step) => step.with?.path)).toEqual([
+    ".cache/ci-build-cache/",
+    ".cache/ci-build-cache/",
+  ]);
+  const needsSnapshot = z
+    .string()
+    .parse(action.outputs["needs-snapshot"]?.value);
+  const build = workflows.find(({ file }) => file === "ci.yml")?.workflow.jobs
+    ?.build;
+  const stages = build?.steps?.filter((step) =>
+    String(step.run).includes("portable-build-cache.mjs snapshot"),
+  );
+  expect(stages).toHaveLength(2);
+  expect(stages?.[1]?.run).toBe(stages?.[0]?.run);
+  for (const [save, hit, artifact, expected] of [
+    ["true", "", "", true],
+    ["true", "false", "", true],
+    ["true", "true", "", false],
+    ["false", "", "", false],
+    ["true", "", "rea-build-cache", false],
+  ] as const) {
+    const needed = evaluatePolicy(needsSnapshot, {
+      inputs: { save, build_cache_artifact: artifact },
+      steps: { shared: { outputs: { "cache-hit": hit } } },
+    });
+    for (const outcome of ["skipped", "success"]) {
+      const steps = {
+        "portable-cache": { outputs: { "needs-snapshot": String(needed) } },
+        "stage-portable": { outcome },
+      };
+      expect(evaluatePolicy(String(stages?.[1]?.if), { steps })).toBe(
+        expected && outcome === "skipped",
+      );
+    }
+  }
+});
+
+it("shares the portable build cache for confirmed Windows tests", () => {
   const ci = workflows.find(({ file }) => file === "ci.yml");
   const jobs = ci?.workflow.jobs;
   const portableCache = jobs?.build?.steps?.filter(
@@ -1018,8 +1179,188 @@ it("publishes verified Windows artifacts under unique names used by downstream j
       portableCache?.map((step) => evaluatePolicy(String(step.if), context)),
     ).toEqual([expected, expected]);
   }
+});
 
-  const producer = jobs?.["windows-native-build"]?.steps ?? [];
+it("keeps the JVM build, Java fixtures and named suites in each matrix checkout", async () => {
+  const patches = await trackedWorkflowFiles("patches");
+  for (const [file, job] of [
+    ["real-jvm-archives.yml", "archive-selection"],
+    ["real-jvm-class-identity.yml", "class-identity"],
+    ["real-jvm-source.yml", "source"],
+  ] as const) {
+    const entry = workflows.find((item) => item.file === file);
+    const steps = entry?.workflow.jobs?.[job]?.steps ?? [];
+    const checkout = steps.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    )?.with;
+    expect(checkout?.["sparse-checkout-cone-mode"], file).toBe(false);
+    const rules = z.string().parse(checkout?.["sparse-checkout"]);
+    const requested = new Set(
+      steps.flatMap((step) =>
+        typeof step.run === "string"
+          ? (step.run.match(/\btests\/[\w./-]+\.(?:java|test\.ts)\b/gu) ?? [])
+          : [],
+      ),
+    );
+    expect(requested.size > 0, file).toBe(job !== "source");
+    const inputs = [
+      ".github/actions/npm-cache/action.yml",
+      ".agents/skills/reverse-engineer-anything/SKILL.md",
+      "package-lock.json",
+      ...patches,
+      "scripts/prepare.mjs",
+      "scripts/verify-jvm.mjs",
+      "scripts/verify/jvm/fetch-vineflower.sh",
+      "src/main.ts",
+      "src/application/java/JvmDebugMetadataService.ts",
+      "tsconfig.build.json",
+      "turbo.json",
+      ...requested,
+    ];
+    const support = [
+      "tests/fixtures/jvmDebugClass.ts",
+      "tests/support/testDeadlines.ts",
+    ];
+    const root = await createTestTempDirectory("rea-jvm-checkout-");
+    const selected = await sparseCheckoutFiles(root, rules, [
+      ...inputs,
+      ...support,
+      "docs/releases/notes.json",
+      "website/worker.mjs",
+      "src/adb/AdbCommand.test.ts",
+      "tests/acceptance/applications/unrelated.test.ts",
+    ]);
+    if (job !== "source") inputs.push(...support);
+    expect(selected, file).toEqual(inputs.toSorted());
+  }
+});
+
+it("keeps Windows build and verifier inputs in every standalone native checkout", async () => {
+  const nativeFiles = await trackedWorkflowFiles("native/windows");
+  expect(nativeFiles.length).toBeGreaterThan(0);
+  const inputs = [
+    ".gitattributes",
+    ".npmrc",
+    ".nvmrc",
+    "package.json",
+    ".github/actions/windows-cross-compiler/action.yml",
+    ".github/actions/ubuntu-archive/action.yml",
+    ".github/actions/host-apt-packages/action.yml",
+    ...nativeFiles,
+    "src/domain/dosMz.test.ts",
+    "src/domain/peCoffHeader.test.ts",
+    "src/domain/peOptionalHeader.test.ts",
+    "src/domain/peSectionHeader.test.ts",
+    "src/domain/windowsNativeArtifact.test.ts",
+    ...(await scriptImportClosure([
+      "scripts/build-windows-native.mjs",
+      "scripts/verify-windows-native-artifact.mjs",
+    ])),
+  ];
+  const inspection = "tests/fixtures/windows-native-inspection-failure.cc";
+  const boundary = "tests/fixtures/windows/processBoundary.cc";
+  for (const [file, job, ...fixtures] of [
+    ["ci.yml", "windows-native-build", inspection, boundary],
+    ["real-android-metadata.yml", "windows-native"],
+    ["real-client-registration.yml", "opencode-windows-native"],
+    ["real-cutter.yml", "windows-native-artifact"],
+    ["real-ghidra-windows.yml", "native-artifact", boundary],
+    ["real-jvm-source.yml", "windows-native"],
+  ] as const) {
+    const entry = workflows.find((item) => item.file === file);
+    const steps = entry?.workflow.jobs?.[job]?.steps;
+    if (job === "windows-native-build") {
+      const { SOURCE_HASH } = z
+        .object({ SOURCE_HASH: z.string() })
+        .parse(steps?.find((step) => step.id === "windows-native-key")?.env);
+      const patterns = Array.from(
+        SOURCE_HASH.matchAll(/'([^']+)'/gu),
+        (match) => match[1]!,
+      );
+      for (const path of [...inputs, ...fixtures])
+        expect(
+          patterns.some((pattern) => posix.matchesGlob(path, pattern)),
+          path,
+        ).toBe(path !== "package.json");
+    }
+    const checkout = steps?.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    )?.with;
+    expect(checkout?.["sparse-checkout-cone-mode"], file).toBe(false);
+    const rules = z.string().parse(checkout?.["sparse-checkout"]);
+    const root = await createTestTempDirectory("rea-windows-checkout-");
+    const selected = await sparseCheckoutFiles(root, rules, [
+      ...inputs,
+      inspection,
+      boundary,
+      "scripts/prepare.mjs",
+      "scripts/lib/test-projects.mjs",
+      "src/domain/sqlite/other.ts",
+      "tests/fixtures/temporaryDirectory.ts",
+      "website/worker.mjs",
+    ]);
+    expect(selected, file).toEqual([...inputs, ...fixtures].toSorted());
+  }
+});
+
+it("skips unused Windows fixture builds only on selected PR cache misses", () => {
+  const native = workflows.find(({ file }) => file === "ci.yml")?.workflow
+    .jobs?.["windows-native-build"];
+  const steps = native?.steps ?? [];
+  const controlsOnly = z.string().parse(native?.env?.WINDOWS_CONTROLS_ONLY);
+  const builds = steps.filter(
+    (step) =>
+      step.run ===
+        "node scripts/build-windows-native.mjs --inspection-fixture" ||
+      step.name === "Build Windows process boundary fixture",
+  );
+  expect(builds).toHaveLength(2);
+  const verify = steps.find(
+    (step) => step.name === "Verify cross-built Windows test fixtures",
+  );
+  for (const [event, mode, curated, hit, build, check] of [
+    ["pull_request", "selected", "false", "", false, false],
+    ["pull_request", "selected", "false", "false", false, false],
+    ["pull_request", "selected", "false", "true", false, true],
+    ["pull_request", "selected", "true", "", true, true],
+    ["pull_request", "selected", "true", "true", false, true],
+    ["pull_request", "selected", "", "", true, true],
+    ["pull_request", "full", "false", "", true, true],
+    ["pull_request", "", "false", "", true, true],
+    ["push", "selected", "false", "", true, true],
+    ["schedule", "selected", "false", "", true, true],
+    ["workflow_dispatch", "selected", "false", "", true, true],
+  ] as const) {
+    const only = evaluatePolicy(controlsOnly, {
+      github: { event_name: event },
+      needs: {
+        changes: { outputs: { test_mode: mode } },
+        build: { outputs: { windows_curated: curated } },
+      },
+    });
+    const context = {
+      env: { WINDOWS_CONTROLS_ONLY: String(only) },
+      steps: { "windows-native-cache": { outputs: { "cache-hit": hit } } },
+    };
+    const runs = (condition: unknown) =>
+      evaluatePolicy(z.string().parse(condition), context);
+    const label = JSON.stringify({ event, mode, curated, hit });
+    expect(
+      builds.map((step) => runs(step.if)),
+      label,
+    ).toEqual([build, build]);
+    expect(runs(verify?.if), label).toBe(check);
+  }
+});
+
+it("publishes verified Windows artifacts only for selected consumers", () => {
+  const jobs = workflows.find(({ file }) => file === "ci.yml")?.workflow.jobs;
+  if (!jobs) throw new Error("Missing CI jobs");
+  const native = jobs["windows-native-build"];
+  expect(native?.needs).toEqual(
+    expect.arrayContaining(["changes", "static", "build"]),
+  );
+  const producer = native?.steps ?? [];
   const verifiedAt = producer.findIndex(
     (step) => step.name === "Verify cross-built Windows test fixtures",
   );
@@ -1046,29 +1387,11 @@ it("publishes verified Windows artifacts under unique names used by downstream j
     ]),
   );
 
-  for (const [job, packageScope, candidates] of [
-    ["package-e2e", "false", ""],
-    ["windows-curated", "true", ""],
-    ["windows-curated", "false", "selected test inventory"],
-  ] as const) {
-    const context = {
-      needs: {
-        changes: {
-          outputs: {
-            runtime: "true",
-            package: packageScope,
-            windows_test_candidates: candidates,
-          },
-        },
-      },
-    };
-    const published = uploads
-      .filter(({ step }) => evaluatePolicy(String(step.if ?? "true"), context))
-      .map(({ step }) => step.with?.name);
-    const expected =
-      job === "windows-curated" ? [...fixtures] : ["windows-native-controls"];
-    expect(published.sort()).toEqual(expected.sort());
-    const downloads = jobs?.[job]?.steps?.flatMap((step) => {
+  const controls = ["windows-native-controls"];
+  const all = [...fixtures].sort();
+  const consumers = ["package-e2e", "windows-curated"];
+  for (const job of consumers) {
+    const downloads = jobs[job]?.steps?.flatMap((step) => {
       const name = step.with?.name;
       return step.uses?.startsWith("actions/download-artifact@") &&
         typeof name === "string" &&
@@ -1076,7 +1399,55 @@ it("publishes verified Windows artifacts under unique names used by downstream j
         ? [name]
         : [];
     });
-    expect(downloads?.sort()).toEqual(expected);
+    expect(downloads?.sort()).toEqual(
+      job === "windows-curated" ? all : controls,
+    );
+  }
+
+  const curated = z
+    .object({ windows_curated: z.string() })
+    .parse(jobs.build?.outputs);
+  for (const [runtime, packageScope, candidates, selection, expectWindows] of [
+    ["false", "false", "", "", false],
+    ["false", "false", "candidate", "", false],
+    ["false", "false", "candidate", "confirmed", true],
+    ["true", "false", "", "", false],
+    ["true", "false", "candidate", "", false],
+    ["true", "false", "candidate", "confirmed", true],
+    ["true", "true", "", "", true],
+  ] as const) {
+    const changes = {
+      outputs: {
+        runtime,
+        package: packageScope,
+        windows_test_candidates: candidates,
+      },
+    };
+    const windows = evaluatePolicy(curated.windows_curated, {
+      needs: { changes },
+      steps: { "windows-tests": { outputs: { selection } } },
+    });
+    const context = {
+      needs: {
+        changes,
+        build: { outputs: { windows_curated: String(windows) } },
+      },
+    };
+    const selected = consumers.filter((job) =>
+      evaluatePolicy(z.string().parse(jobs[job]?.if), context),
+    );
+    expect(selected.includes("windows-curated")).toBe(expectWindows);
+    expect(selected.includes("package-e2e")).toBe(runtime === "true");
+    expect(evaluatePolicy(z.string().parse(native?.if), context)).toBe(
+      selected.length > 0,
+    );
+    if (!selected.length) continue;
+    const published = uploads
+      .filter(({ step }) =>
+        evaluatePolicy(z.string().parse(step.if ?? "true"), context),
+      )
+      .map(({ step }) => z.string().parse(step.with?.name));
+    expect(published.sort()).toEqual(expectWindows ? all : controls);
   }
 });
 
@@ -1134,7 +1505,7 @@ it("passes the npm cache owner's selected path to package installation", async (
   );
   expect(steps[cacheIndex]?.id).toBe("npm-cache");
   const consumerIndex = steps.findIndex(
-    (step) => step.run === "npm run verify:package",
+    (step) => step.run === packageVerificationCommand,
   );
   expect(consumerIndex).toBeGreaterThan(cacheIndex);
   expect(
@@ -1150,32 +1521,27 @@ it("requires an explicit cache policy wherever a workflow runs Turbo", async () 
       JSON.parse(await readFile(join(repository, "package.json"), "utf8")),
     ).scripts;
   const turboScripts = new Set<string>();
+  const runsTurboCommand = (command: string): boolean => {
+    if (/\bturbo\b/u.test(command)) return true;
+    for (const name of packageScriptNames(command))
+      if (turboScripts.has(name)) return true;
+    return false;
+  };
   let discovered = true;
   while (discovered) {
     discovered = false;
     for (const [scriptName, scriptCommand] of Object.entries(packageScripts)) {
-      if (turboScripts.has(scriptName)) continue;
-      if (/\bturbo\b|run-turbo\.mjs/u.test(scriptCommand)) {
-        turboScripts.add(scriptName);
-        discovered = true;
+      if (turboScripts.has(scriptName) || !runsTurboCommand(scriptCommand))
         continue;
-      }
-      for (const match of scriptCommand.matchAll(/\bnpm run ([\w:-]+)/gu))
-        if (match[1] !== undefined && turboScripts.has(match[1])) {
-          turboScripts.add(scriptName);
-          discovered = true;
-          break;
-        }
+      turboScripts.add(scriptName);
+      discovered = true;
     }
   }
-  const runsTurboCommand = (command: string): boolean => {
-    if (/\bturbo\b/u.test(command)) return true;
-    for (const match of command.matchAll(
-      /\bnpm run (?:--silent\s+)?(?!--)([\w:-]+)/gu,
-    ))
-      if (match[1] !== undefined && turboScripts.has(match[1])) return true;
-    return false;
-  };
+  expect(runsTurboCommand("node --run verify:package")).toBe(true);
+  expect(runsTurboCommand(packageVerificationCommand)).toBe(true);
+  expect(packageScripts["verify:package"]).toBe(
+    packageVerificationCommand.replace("node --run", "npm run"),
+  );
   const checkedPolicies = new Set<string>();
   const explicitGrant = z.object({
     workflow_call: z.object({

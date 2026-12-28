@@ -3,6 +3,8 @@ import { matchesGlob } from "node:path";
 import { expect, it } from "vitest";
 import { parse } from "yaml";
 import { z } from "zod";
+import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { sparseCheckoutFiles } from "../../support/workflowGit.js";
 import { conditionValue } from "../../support/workflowSteps.js";
 import {
   CODEQL_LANGUAGES,
@@ -29,7 +31,7 @@ const workflowDocument = z
   .object({
     on: z.object({
       push: triggerPathsSchema,
-      pull_request: triggerPathsSchema,
+      pull_request: z.strictObject({ branches: z.array(z.string()) }),
       schedule: z.array(z.object({ cron: z.string() })),
       workflow_dispatch: z.unknown(),
     }),
@@ -42,7 +44,6 @@ const workflowDocument = z
       scope: z.object({
         if: z.string(),
         outputs: z.object({
-          run: z.string(),
           languages: z.string(),
         }),
         steps: z.array(
@@ -90,19 +91,23 @@ const excluded = (path: string): boolean =>
   matchesPatterns(path, configuration["paths-ignore"]);
 
 const triggerIgnored = (path: string): boolean =>
-  matchesPatterns(path, workflowDocument.on.push["paths-ignore"]) ||
-  matchesPatterns(path, workflowDocument.on.pull_request["paths-ignore"]);
+  matchesPatterns(path, workflowDocument.on.push["paths-ignore"]);
 
-it.each([
+const omittedTests = [
   "tests/fixtures/fakeHopper.mjs",
   "tests/conformance/ghidra/riscv-checks.mjs",
   "tests/support/analysis-efficiency/resource-run.py",
+  "src/process/ExecFileOutput.test.ts",
+  "src/example.test.ts",
+];
+
+it.each([
+  ...omittedTests,
   "scripts/fixtures/http3-lab.py",
   "scripts/fixtures/managed/pe.mjs",
   "scripts/verify/advertised-schemas/engines.py",
   "scripts/verify-real-browser.mjs",
   "scripts/verify-qwen-client.mjs",
-  "src/process/ExecFileOutput.test.ts",
   "src/process/ProcessOwnership.fixture.ts",
   "scripts/lib/http3-verifier-lifecycle.test.mjs",
   "bridge/pwndbg/test_core_context.py",
@@ -112,7 +117,7 @@ it.each([
   expect(triggerIgnored(path)).toBe(true);
 });
 
-it.each([
+const productionInputs = [
   "src/process/ExecFileOutput.ts",
   "src/filesystem/RegularFile.ts",
   "src/application/ClientConfigurationPublication.ts",
@@ -129,11 +134,30 @@ it.each([
   "scripts/verify-package-update.mjs",
   "scripts/verify-windows-native-artifact.mjs",
   "docs/.vitepress/config.ts",
+  ".github/codeql/production.yml",
+  ".github/workflows/codeql.yml",
   ".github/workflows/release.yml",
   ".github/actions/publish-mcp/action.yml",
-])("retains production or release input %s", (path) => {
+];
+
+it.each(productionInputs)("retains production or release input %s", (path) => {
   expect(excluded(path)).toBe(false);
   expect(triggerIgnored(path)).toBe(false);
+});
+
+it("checks out production inputs without the excluded test tree and colocated suites", async () => {
+  const checkout = workflowDocument.jobs.analyze.steps.find((step) =>
+    step.uses.startsWith("actions/checkout@"),
+  )?.with;
+  expect(checkout?.["persist-credentials"]).toBe(false);
+  expect(checkout?.["sparse-checkout-cone-mode"]).toBe(false);
+  const rules = z.string().parse(checkout?.["sparse-checkout"]);
+  const root = await createTestTempDirectory("rea-production-checkout-");
+  const selected = await sparseCheckoutFiles(root, rules, [
+    ...productionInputs,
+    ...omittedTests,
+  ]);
+  expect(selected).toEqual(productionInputs.toSorted());
 });
 
 it("retains all packaged entrypoints and the existing local-input threat model", async () => {
@@ -180,9 +204,7 @@ it("uses the scope in a bounded workflow gated on administrator activation", () 
   expect(workflowDocument.concurrency["cancel-in-progress"]).toBe(
     "${{ github.event_name == 'pull_request' }}",
   );
-  expect(workflowDocument.on.push["paths-ignore"]).toEqual(
-    workflowDocument.on.pull_request["paths-ignore"],
-  );
+  expect(workflowDocument.on.pull_request).toEqual({ branches: ["main"] });
   const scopeCheckout = workflowDocument.jobs.scope.steps.find((step) =>
     step.uses?.startsWith("actions/checkout@"),
   );
@@ -213,18 +235,26 @@ it("allocates a language selector only for active pull requests", () => {
   const evaluate = (
     event: string,
     result: string,
-    run: string,
-    enabled = "true",
-    cancelled = false,
+    languages: readonly string[],
+    {
+      enabled = "true",
+      cancelled = false,
+      repository = "morluto/rea",
+      fork = false,
+    } = {},
   ) => {
     const context = {
-      github: { event_name: event },
+      github: {
+        event_name: event,
+        repository,
+        event: { pull_request: { head: { repo: { fork } } } },
+      },
       vars: { REA_CODEQL_ADVANCED: enabled },
       cancelled: () => cancelled,
       needs: {
         scope: {
           result,
-          outputs: { run, languages: run === "true" ? '["python"]' : "" },
+          outputs: { languages: JSON.stringify(languages) },
         },
       },
       fromJSON: JSON.parse,
@@ -237,17 +267,33 @@ it("allocates a language selector only for active pull requests", () => {
     ];
   };
 
+  const disabled = { enabled: "false" };
+  const cancelled = { cancelled: true };
   for (const event of ["push", "schedule", "workflow_dispatch"]) {
-    expect(evaluate(event, "skipped", "")).toEqual([false, CODEQL_LANGUAGES]);
-    expect(evaluate(event, "skipped", "", "false")).toEqual([false, []]);
-    expect(evaluate(event, "skipped", "", "true", true)).toEqual([false, []]);
+    expect(evaluate(event, "skipped", [])).toEqual([false, CODEQL_LANGUAGES]);
+    expect(evaluate(event, "skipped", [], disabled)).toEqual([false, []]);
+    expect(evaluate(event, "skipped", [], cancelled)).toEqual([false, []]);
   }
   const pr = "pull_request";
-  expect(evaluate(pr, "success", "true")).toEqual([true, ["python"]]);
-  expect(evaluate(pr, "success", "false")).toEqual([true, []]);
-  expect(evaluate(pr, "failure", "true")).toEqual([true, []]);
-  expect(evaluate(pr, "skipped", "", "false")).toEqual([false, []]);
-  expect(evaluate(pr, "success", "true", "true", true)).toEqual([true, []]);
+  expect(evaluate(pr, "success", ["python"])).toEqual([true, ["python"]]);
+  expect(evaluate(pr, "success", ["actions"])).toEqual([true, ["actions"]]);
+  expect(evaluate(pr, "failure", [])).toEqual([true, []]);
+  expect(evaluate(pr, "skipped", [], disabled)).toEqual([false, []]);
+  expect(evaluate(pr, "success", ["python"], cancelled)).toEqual([true, []]);
+
+  const fromFork = { enabled: "", fork: true };
+  expect(evaluate(pr, "success", ["javascript-typescript"], fromFork)).toEqual([
+    true,
+    ["javascript-typescript"],
+  ]);
+  expect(evaluate(pr, "failure", [], fromFork)).toEqual([true, []]);
+  for (const inactive of [
+    { enabled: "" },
+    { ...fromFork, repository: "other/rea" },
+    { ...disabled, fork: true },
+  ]) {
+    expect(evaluate(pr, "skipped", [], inactive)).toEqual([false, []]);
+  }
 });
 
 const SHA_BASE = "a".repeat(40);
@@ -270,7 +316,7 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
           changedFiles: () => [],
         },
       ),
-    ).toMatchObject({ run: true, languages: CODEQL_LANGUAGES });
+    ).toMatchObject({ languages: CODEQL_LANGUAGES });
   }
   expect(
     selectPr([
@@ -282,7 +328,7 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
       "scripts/verify-real-browser.mjs",
       "scripts/verify-qwen-client.mjs",
     ]),
-  ).toMatchObject({ run: false, languages: [] });
+  ).toMatchObject({ languages: ["actions"] });
   expect(
     selectPr([
       "src/process/ExecFileOutput.ts",
@@ -290,7 +336,6 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
       "scripts/verify/advertised-schemas/engines.py",
     ]),
   ).toMatchObject({
-    run: true,
     languages: ["javascript-typescript"],
   });
   expect(
@@ -300,7 +345,6 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
       "scripts/verify-qwen-client.mjs",
     ]),
   ).toMatchObject({
-    run: true,
     languages: ["python"],
   });
   expect(
@@ -309,7 +353,6 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
       ".github/actions/publish-mcp/action.yml",
     ]),
   ).toMatchObject({
-    run: true,
     languages: ["actions"],
   });
   for (const broad of [
@@ -319,7 +362,6 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
     "scripts/unknown-entrypoint",
   ]) {
     expect(selectPr([broad]), broad).toMatchObject({
-      run: true,
       languages: CODEQL_LANGUAGES,
     });
   }
@@ -328,7 +370,7 @@ it("selects affected CodeQL languages on pull requests and fails closed on share
       { event: "pull_request", base: "not-a-sha", head: SHA_HEAD },
       { mergeBase: (base) => base, changedFiles: () => [] },
     ),
-  ).toMatchObject({ run: true, languages: CODEQL_LANGUAGES });
+  ).toMatchObject({ languages: CODEQL_LANGUAGES });
 });
 
 it("excludes hidden-directory prose while retaining CodeQL coverage for code", () => {
@@ -339,16 +381,15 @@ it("excludes hidden-directory prose while retaining CodeQL coverage for code", (
       ".agents/notes/flow.mermaid",
       ".agents/notes/values.csv",
     ]),
-  ).toMatchObject({ run: false, languages: [] });
+  ).toMatchObject({ languages: ["actions"] });
   expect(
     selectPr([
       ".agents/helper.ts",
       ".agents/helper.py",
       ".github/workflows/check.yml",
     ]),
-  ).toMatchObject({ run: true, languages: CODEQL_LANGUAGES });
+  ).toMatchObject({ languages: CODEQL_LANGUAGES });
   expect(selectPr(["docs/.vitepress/README.md"])).toMatchObject({
-    run: true,
     languages: ["javascript-typescript"],
   });
 });

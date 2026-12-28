@@ -9,7 +9,11 @@ import {
   quotedSourceText,
   tokenize,
 } from "../verify/source-tokens.mjs";
-import { PR_CI_HEALTH_INPUTS, SHARED_BOUNDARY } from "./scopes.mjs";
+import {
+  FULL_COVERAGE_REPORT_INPUTS,
+  PR_CI_HEALTH_INPUTS,
+  SHARED_BOUNDARY,
+} from "./scopes.mjs";
 
 export const SELECTION_CAP = 400;
 const SHADOW_CAP = 600;
@@ -191,6 +195,15 @@ const PR_CI_HEALTH_TESTS = [
   "tests/boundary/filesystem/ciPrHealthHeadLookup.test.ts",
 ];
 const EXPLICIT_TEST_OWNERS = [
+  ...FULL_COVERAGE_REPORT_INPUTS.flatMap((path) =>
+    [
+      "tests/boundary/filesystem/ciChangeScope.test.ts",
+      "tests/boundary/filesystem/ciCoverageReports.test.ts",
+      "tests/boundary/filesystem/ciFeedback.test.ts",
+      "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+      "tests/boundary/filesystem/ciTestReports.test.ts",
+    ].map((test) => [path, test]),
+  ),
   ...PR_CI_HEALTH_INPUTS.flatMap((path) =>
     PR_CI_HEALTH_TESTS.map((test) => [path, test]),
   ),
@@ -200,6 +213,10 @@ const EXPLICIT_TEST_OWNERS = [
     "tests/boundary/filesystem/ciRequiredLanes.test.ts",
     "tests/boundary/filesystem/workflowActionPinning.test.ts",
   ].map((owner) => [".github/workflows/pr-title.yml", owner]),
+  ...[
+    "tests/boundary/pcap/pcapProviderCrossPlatform.test.ts",
+    "tests/boundary/pcap/pcapProviderWindowsStubs.test.ts",
+  ].map((owner) => ["tests/fixtures/pcap/{tshark,capinfos}-stub.cmd", owner]),
   [
     "tests/fixtures/cli-parity/*.txt",
     "tests/boundary/cli/cliParityGoldens.test.ts",
@@ -209,13 +226,45 @@ const EXPLICIT_TEST_OWNERS = [
     "tests/boundary/cli/cliContractSchemaParity.test.ts",
   ],
   [
+    "src/application/binaryDiagnostics/ElfDebugLinkService.ts",
+    "tests/acceptance/elfDebugLinkCli.test.ts",
+  ],
+  [
     "tests/support/targetFailure/readers/*.ts",
     "tests/acceptance/targetFailureConformance.test.ts",
+  ],
+  [
+    "src/artifacts/KubernetesAuditLogArtifactReader.ts",
+    "tests/acceptance/kubernetesAuditLogCli.test.ts",
+  ],
+  [
+    "src/domain/firmware/devicetreeParser.ts",
+    "tests/acceptance/devicetreeCli.test.ts",
+  ],
+  [
+    "src/native/debugMap/DelphiMapParser.ts",
+    "tests/acceptance/delphiMapCliMcp.test.ts",
+  ],
+  [
+    "src/application/wasm/WasmInterfaceComparisonService.ts",
+    "tests/acceptance/wasmInterfaceComparison.test.ts",
   ],
   [
     "src/domain/managed/managedMemberPointers.ts",
     "src/dotnet/ManagedMemberPointers.test.ts",
   ],
+  ...[
+    "tests/acceptance/arArchiveExtraction.test.ts",
+    "tests/boundary/filesystem/arArchiveExtraction.test.ts",
+  ].map((owner) => ["src/artifacts/ArArtifactReader.ts", owner]),
+  ...[
+    "tests/acceptance/vsixPackageCli.test.ts",
+    "tests/boundary/mcp/vsixPackageMcp.test.ts",
+  ].map((owner) => ["src/vsix/VsixPackageParser.ts", owner]),
+  ...[
+    "tests/acceptance/tarArchiveCli.test.ts",
+    "tests/boundary/mcp/tarArchiveMcp.test.ts",
+  ].map((owner) => ["src/artifacts/tar/TarArtifactReader.ts", owner]),
   [
     "src/domain/zipPackageFormat.ts",
     "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
@@ -228,14 +277,83 @@ const EXPLICIT_TEST_OWNERS = [
     "src/resources/ZipArtifactReader.ts",
     "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
   ],
+  ...[
+    "src/artifacts/Zip64TailCompatibility.test.ts",
+    "src/artifacts/ZipArtifactReader.test.ts",
+    "src/artifacts/ZipMemberRegion.test.ts",
+    "tests/acceptance/artifactZipLeadingBytes.test.ts",
+    "tests/acceptance/artifactZipOptionalZip64.test.ts",
+    "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
+    "tests/boundary/filesystem/zip64LeadingBytes.test.ts",
+    "tests/boundary/filesystem/zipArchiveContents.test.ts",
+    "tests/boundary/providers/desktopEmptyZip.test.ts",
+    "tests/boundary/providers/desktopZipComments.test.ts",
+    "tests/boundary/providers/desktopZipPython.test.ts",
+  ].map((owner) => ["src/resources/Zip64TailReader.ts", owner]),
+  [
+    "src/domain/il2cpp/il2cppMetadata.ts",
+    "tests/boundary/cli/artifactInputLimits.test.ts",
+  ],
+  [
+    "src/il2cpp/Il2cppMetadataProvider.ts",
+    "tests/boundary/cli/artifactInputLimits.test.ts",
+  ],
   [
     "src/resources/AsarHeader.ts",
     "tests/boundary/filesystem/zipDetection.test.ts",
   ],
 ];
+const PROVIDER_CHECKOUT_TEST =
+  "tests/boundary/filesystem/ciProviderCheckouts.test.ts";
+const VERIFIER_WORKFLOW_OWNERS = new Map(
+  Object.entries({
+    "ghidra-bridge-sources": [
+      PROVIDER_CHECKOUT_TEST,
+      "tests/boundary/filesystem/ghidraBridgeSources.test.ts",
+    ],
+    "real-agentenv": [PROVIDER_CHECKOUT_TEST],
+    "real-android-metadata": [],
+    "real-apk-signature": [PROVIDER_CHECKOUT_TEST],
+    "real-binary-layout": [PROVIDER_CHECKOUT_TEST],
+    "real-browser": [PROVIDER_CHECKOUT_TEST],
+    "real-client-registration": [
+      "tests/boundary/filesystem/ciBuildArchives.test.ts",
+    ],
+    "real-evm-interface": [],
+    "real-go-binary": [PROVIDER_CHECKOUT_TEST],
+    "real-javascript-recovery": [PROVIDER_CHECKOUT_TEST],
+    "real-jvm-archives": [
+      "tests/boundary/filesystem/realJvmArchivesWorkflow.test.ts",
+    ],
+    "real-jvm-class-identity": [],
+    "real-jvm-source": [],
+    "real-packet-capture": ["tests/evaluation/providerRequiredCases.test.ts"],
+    "real-recorded-crash": [PROVIDER_CHECKOUT_TEST],
+    "real-rizin": [],
+    "real-signal-recording": ["tests/evaluation/providerRequiredCases.test.ts"],
+    "real-web-network-captures": [
+      PROVIDER_CHECKOUT_TEST,
+      "tests/boundary/filesystem/nativeProfileDownload.test.ts",
+    ],
+    "real-web-runtime": [PROVIDER_CHECKOUT_TEST],
+    "real-web-source-map": [PROVIDER_CHECKOUT_TEST],
+    "sqlite-runtime": [],
+  }).map(([name, owners]) => [
+    `.github/workflows/${name}.yml`,
+    [
+      "tests/boundary/filesystem/ciCachePolicy.test.ts",
+      "tests/boundary/filesystem/ciChangeScope.test.ts",
+      "tests/boundary/filesystem/ciJobTimings.test.ts",
+      "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+      "tests/boundary/filesystem/workflowActionPinning.test.ts",
+      ...owners,
+    ],
+  ]),
+);
 const TEST_INVENTORY_OWNER = "tests/boundary/filesystem/ciTestProjects.test.ts";
 const explicitTestOwners = (path) => [
   ...new Set([
+    ...(VERIFIER_WORKFLOW_OWNERS.get(path) ?? []),
     ...EXPLICIT_TEST_OWNERS.filter(([pattern]) =>
       matchesGlob(path, pattern),
     ).map(([, owner]) => owner),
@@ -283,8 +401,9 @@ const isProse = (path) =>
     !DOCS_CODE.test(path) &&
     !path.endsWith("/package.json")) ||
   path.startsWith("licenses/");
+const isFixturePath = (path) => path.startsWith("tests/fixtures/");
 const isTraceableFixture = (path) =>
-  path.startsWith("tests/fixtures/") &&
+  isFixturePath(path) &&
   !isTest(path) &&
   !isProse(path) &&
   !isCheckerInput(path) &&
@@ -295,6 +414,7 @@ const ERROR_CLASSIFICATION = /^src\/domain\/analysisError/u;
 const untracedInput = (path) =>
   !isTest(path) &&
   SHARED_BOUNDARY.test(path) &&
+  !FULL_COVERAGE_REPORT_INPUTS.includes(path) &&
   !PR_CI_HEALTH_INPUTS.includes(path)
     ? `Shared boundary: ${path}`
     : !isTest(path) && ERROR_CLASSIFICATION.test(path)
@@ -433,7 +553,7 @@ const fixtureUrlDirectory = (path, source, tokens, index) => {
   const decoded = moduleUrlPath(prefix);
   if (!decoded) return undefined;
   const directory = posix.join(posix.dirname(path), decoded);
-  return directory.startsWith("tests/fixtures/") ? directory : undefined;
+  return isFixturePath(directory) ? directory : undefined;
 };
 
 const referencesOf = (path, source) => {
@@ -477,20 +597,52 @@ const referencesOf = (path, source) => {
   };
 };
 
+const mayImport = (file, source, targets) => {
+  if (/%[\da-fA-F]{2}/u.test(source)) return true;
+  for (const target of targets) {
+    const stem = posix.basename(target).replace(/\.m?ts$/u, ".");
+    if (source.includes(stem) || file.includes(stem)) return true;
+  }
+  return false;
+};
+
 export function traceAffectedTests({ files, snapshot }) {
   const untraced = files.flatMap((path) => untracedInput(path) ?? []);
 
   const tracked = snapshot.list();
   const trackedSet = new Set(tracked);
+  for (const path of files)
+    if (FULL_COVERAGE_REPORT_INPUTS.includes(path) && !trackedSet.has(path))
+      untraced.push(`Missing coverage reporter ${path}`);
   const tests = tracked.filter(isTest);
   const helpers = tracked.filter(isHelper);
+  if (files.some((path) => VERIFIER_WORKFLOW_OWNERS.has(path))) {
+    for (const path of files) {
+      if (!trackedSet.has(path))
+        untraced.push(`Missing verifier workflow change input: ${path}`);
+      else if (
+        !VERIFIER_WORKFLOW_OWNERS.has(path) &&
+        !isTest(path) &&
+        path !== "tests/support/workflowGit.ts" &&
+        path !== "tests/support/workflowSteps.ts"
+      )
+        untraced.push(`Mixed verifier workflow change: ${path}`);
+    }
+  }
   const sources = snapshot.read([...tests, ...helpers]);
-  const references = new Map(
-    [...tests, ...helpers].map((path) => [
-      path,
-      referencesOf(path, sources.get(path) ?? ""),
-    ]),
-  );
+  const references = new Map();
+  const sourceOf = (file) => sources.get(file) ?? "";
+  const referencesFor = (file) => {
+    if (!references.has(file))
+      references.set(file, referencesOf(file, sourceOf(file)));
+    return references.get(file);
+  };
+  const candidateImports = (file, targets) =>
+    references.has(file) || mayImport(file, sourceOf(file), targets)
+      ? referencesFor(file).imports
+      : undefined;
+  const importsAny = (file, targets) =>
+    candidateImports(file, targets)?.some((target) => targets.has(target));
 
   const selected = new Map();
   const select = (path, reason) => {
@@ -516,22 +668,23 @@ export function traceAffectedTests({ files, snapshot }) {
     for (const test of tests)
       if (
         directories.has(posix.dirname(test)) &&
-        /\breaddir(?:Sync)?\s*\(/u.test(sources.get(test) ?? "")
+        /\breaddir(?:Sync)?\s*\(/u.test(sourceOf(test))
       )
         select(test, "beside");
   }
 
   const isNamedTarget = (path) =>
-    isTest(path) ||
-    path.startsWith("scripts/") ||
-    path.startsWith("tests/fixtures/");
+    isTest(path) || path.startsWith("scripts/") || isFixturePath(path);
   const mentionsPath = (file, path) =>
-    (sources.get(file) ?? "").includes(path) ||
-    references
-      .get(file)
-      .fixtureDirectories.some((directory) => path.startsWith(directory));
+    sourceOf(file).includes(path) ||
+    (isFixturePath(path) &&
+      sourceOf(file).includes("URL") &&
+      sourceOf(file).includes("${") &&
+      referencesFor(file).fixtureDirectories.some((directory) =>
+        path.startsWith(directory),
+      ));
   const hasLiteralPath = (file, path) =>
-    references.get(file).literalPaths.has(path);
+    sourceOf(file).includes(path) && referencesFor(file).literalPaths.has(path);
   const names = (file, paths, matches = mentionsPath) =>
     paths.some((path) => matches(file, path));
 
@@ -542,12 +695,7 @@ export function traceAffectedTests({ files, snapshot }) {
       scanned = reached.size;
       for (const helper of helpers) {
         if (reached.has(helper)) continue;
-        if (
-          references
-            .get(helper)
-            .imports.some((target) => reached.has(target)) ||
-          names(helper, namedReached, matches)
-        )
+        if (importsAny(helper, reached) || names(helper, namedReached, matches))
           reached.add(helper);
       }
     }
@@ -566,8 +714,7 @@ export function traceAffectedTests({ files, snapshot }) {
     }
   }
   for (const test of tests)
-    if (references.get(test).imports.some((target) => affected.has(target)))
-      select(test, "imports");
+    if (importsAny(test, affected)) select(test, "imports");
   const named = (reached) => [
     ...new Set([...files, ...[...reached].filter(isNamedTarget)]),
   ];
@@ -576,9 +723,7 @@ export function traceAffectedTests({ files, snapshot }) {
     const reached = throughHelpers([path], hasLiteralPath);
     const paths = [...reached].filter(isNamedTarget);
     return tests.some(
-      (test) =>
-        references.get(test).imports.some((target) => reached.has(target)) ||
-        names(test, paths, hasLiteralPath),
+      (test) => importsAny(test, reached) || names(test, paths, hasLiteralPath),
     );
   };
 
@@ -623,15 +768,13 @@ export function traceAffectedTests({ files, snapshot }) {
   );
   if (changedOwners.size) {
     const launchers = throughHelpers(
-      helpers.filter((path) =>
-        LAUNCHES_BUILT_RUNTIME.test(sources.get(path) ?? ""),
-      ),
+      helpers.filter((path) => LAUNCHES_BUILT_RUNTIME.test(sourceOf(path))),
     );
     for (const test of tests) {
-      const targets = references.get(test).imports;
+      const targets = candidateImports(test, changedOwners);
       if (
-        targets.some((target) => changedOwners.has(posix.dirname(target))) &&
-        (LAUNCHES_BUILT_RUNTIME.test(sources.get(test) ?? "") ||
+        targets?.some((target) => changedOwners.has(posix.dirname(target))) &&
+        (LAUNCHES_BUILT_RUNTIME.test(sourceOf(test)) ||
           targets.some((target) => launchers.has(target)))
       )
         select(test, "built");
@@ -644,7 +787,7 @@ export function traceAffectedTests({ files, snapshot }) {
       if (
         posix.dirname(test) === posix.dirname(path) &&
         (test.startsWith(`${stem}.`) ||
-          /\breaddir(?:Sync)?\s*\(/u.test(sources.get(test) ?? ""))
+          /\breaddir(?:Sync)?\s*\(/u.test(sourceOf(test)))
       )
         select(test, "beside");
   }
@@ -660,6 +803,11 @@ export function traceAffectedTests({ files, snapshot }) {
   const reachedPaths = named(affected);
   for (const test of tests)
     if (names(test, reachedPaths)) select(test, "names");
+  if (
+    selected.size > 0 &&
+    files.some((path) => /^scripts\/.+\.(?:m?js|ts)$/u.test(path))
+  )
+    select("tests/evaluation/verifierCdpCommands.test.ts", "owner");
   return { selected, untraced };
 }
 

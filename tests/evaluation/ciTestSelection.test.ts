@@ -161,6 +161,120 @@ it("traces relative Vitest imports through helpers and type arguments", () => {
   expect(selectedFiles(result)).toEqual([direct, actual, mocked]);
 });
 
+it("revisits earlier helpers as encoded imports reach new module names", () => {
+  const changed = "src/domain/input.ts";
+  const consumer = "tests/evaluation/consumer.test.ts";
+  const result = plan([changed], {
+    [changed]: "",
+    [consumer]: 'import "../support/wrapper.mjs";',
+    "tests/support/wrapper.mts": 'export { read } from "./reader.mjs";',
+    "tests/support/reader.mts":
+      'export { read } from "../../src/domain/%69nput.js";',
+    "tests/evaluation/unrelated.test.ts": 'import "../other/wrapper.mjs";',
+  });
+  expect(selectedFiles(result)).toEqual([consumer]);
+});
+
+it("selects shared and dedicated verifier workflow tests with their changed consumers", () => {
+  const sqlite = ".github/workflows/sqlite-runtime.yml";
+  const capture = ".github/workflows/real-web-network-captures.yml";
+  const helper = "tests/support/workflowGit.ts";
+  const consumer = "tests/boundary/filesystem/checkouts.test.ts";
+  const changed = "tests/evaluation/extra.test.ts";
+  const common = [
+    "tests/boundary/filesystem/ciCachePolicy.test.ts",
+    "tests/boundary/filesystem/ciChangeScope.test.ts",
+    "tests/boundary/filesystem/ciJobTimings.test.ts",
+    "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+    "tests/boundary/filesystem/workflowActionPinning.test.ts",
+  ];
+  const checkout = "tests/boundary/filesystem/ciProviderCheckouts.test.ts";
+  const download = "tests/boundary/filesystem/nativeProfileDownload.test.ts";
+  const dedicated: Record<string, string[]> = {
+    [checkout]: [
+      "ghidra-bridge-sources",
+      "real-agentenv",
+      "real-apk-signature",
+      "real-binary-layout",
+      "real-browser",
+      "real-go-binary",
+      "real-javascript-recovery",
+      "real-recorded-crash",
+      "real-web-network-captures",
+      "real-web-runtime",
+      "real-web-source-map",
+    ],
+    [download]: ["real-web-network-captures"],
+    "tests/boundary/filesystem/ciBuildArchives.test.ts": [
+      "real-client-registration",
+    ],
+    "tests/boundary/filesystem/ghidraBridgeSources.test.ts": [
+      "ghidra-bridge-sources",
+    ],
+    "tests/boundary/filesystem/realJvmArchivesWorkflow.test.ts": [
+      "real-jvm-archives",
+    ],
+    "tests/evaluation/providerRequiredCases.test.ts": [
+      "real-packet-capture",
+      "real-signal-recording",
+    ],
+  };
+  const workflows = new Set([
+    "real-android-metadata",
+    "real-evm-interface",
+    "real-jvm-class-identity",
+    "real-jvm-source",
+    "real-rizin",
+    "sqlite-runtime",
+    ...Object.values(dedicated).flat(),
+  ]);
+  const sources: Record<string, string> = {
+    ...Object.fromEntries(
+      [...common, ...Object.keys(dedicated)].map((file) => [file, ""]),
+    ),
+    ...Object.fromEntries(
+      [...workflows].map((name) => [`.github/workflows/${name}.yml`, ""]),
+    ),
+    [helper]: "",
+    [consumer]: 'import "../../support/workflowGit.js";',
+    [changed]: "",
+    "tests/evaluation/unrelated.test.ts": "",
+  };
+  for (const name of workflows) {
+    const workflow = `.github/workflows/${name}.yml`;
+    const expected = [
+      ...common,
+      ...Object.entries(dedicated)
+        .filter(([, names]) => names.includes(name))
+        .map(([test]) => test),
+    ].toSorted();
+    expect(selectedFiles(plan([workflow], sources)), name).toEqual(expected);
+    for (const path of [workflow, ...expected]) {
+      const { [path]: _removed, ...rest } = sources;
+      expect(plan([workflow], rest), `${name} without ${path}`).toMatchObject({
+        mode: "full",
+      });
+    }
+  }
+  const paths = [sqlite, capture, helper, changed];
+  expect(selectedFiles(plan(paths, sources))).toEqual(
+    [...common, checkout, download, consumer, changed].toSorted(),
+  );
+  for (const path of paths) {
+    const { [path]: _removed, ...rest } = sources;
+    expect(plan(paths, rest)).toMatchObject({ mode: "full" });
+  }
+  for (const other of [
+    ".github/workflows/ci.yml",
+    ".github/workflows/real-new.yml",
+    "src/domain/Value.ts",
+    "tests/support/other.ts",
+  ])
+    expect(plan([sqlite, other], { ...sources, [other]: "" })).toMatchObject({
+      mode: "full",
+    });
+});
+
 it("selects the policy tests for changes to the pull request title workflow", () => {
   const workflow = ".github/workflows/pr-title.yml";
   const titles = "tests/boundary/filesystem/ciPrEvents.test.ts";
@@ -188,6 +302,41 @@ it("selects the policy tests for changes to the pull request title workflow", ()
     plan([workflow, ".github/workflows/ci.yml"], sources),
     "Input is not traced to tests: .github/workflows/ci.yml",
   );
+});
+
+it.each([
+  "scripts/ci/coverage-files-reporter.mjs",
+  "scripts/ci/coverage-merge-provider.mjs",
+])("selects the full-coverage report tests for %s", (path) => {
+  const owners = [
+    "tests/boundary/filesystem/ciChangeScope.test.ts",
+    "tests/boundary/filesystem/ciCoverageReports.test.ts",
+    "tests/boundary/filesystem/ciFeedback.test.ts",
+    "tests/boundary/filesystem/ciRequiredLanes.test.ts",
+    "tests/boundary/filesystem/ciTestReports.test.ts",
+  ];
+  const tests = Object.fromEntries(owners.map((test) => [test, ""]));
+  const sources = {
+    ...tests,
+    [path]: "",
+    "tests/boundary/filesystem/unrelated.test.ts": "",
+  };
+  expect(selectedFiles(plan([path], sources))).toEqual(owners);
+  expectFullPlan(plan([path], tests), `Missing coverage reporter ${path}`);
+  for (const owner of owners) {
+    const { [owner]: _missing, ...remaining } = sources;
+    expectFullPlan(
+      plan([path], remaining),
+      `Missing test owner ${owner} for ${path}`,
+    );
+  }
+  for (const shared of [
+    "scripts/ci/coverage-blob-reporter.mjs",
+    "scripts/ci/coverage-ranges.mjs",
+    "scripts/ci/junit-reporter.mjs",
+    "scripts/ci/test-timing-reporter.mjs",
+  ])
+    expectFullPlan(plan([path, shared], sources), `Shared boundary: ${shared}`);
 });
 
 it("selects a registry guard when a named test changes or moves", () => {
@@ -270,6 +419,10 @@ it("selects tests that start the built runtime beside a changed presentation own
     "tests/fixtures/wrapper.ts": 'read("tests/fixtures/router.ts");',
     "tests/fixtures/router.ts": 'read("tests/fixtures/client.ts");',
     "tests/fixtures/client.ts": 'import "../support/launch.js";',
+    "src/server/sibling.test.ts":
+      'import "./recovery.js"; resolve("dist/main.js");',
+    "tests/boundary/mcp/encoded.test.ts":
+      'import "../../../src/%73erver/recovery.js"; resolve("dist/main.js");',
     "tests/boundary/mcp/direct.test.ts":
       'import "../../../src/server/recovery.js"; resolve("dist/main.js");',
     "tests/boundary/mcp/helper.test.ts":
@@ -286,7 +439,9 @@ it("selects tests that start the built runtime beside a changed presentation own
       'import { Ajv2020 } from "ajv/dist/2020.js"; import "../../../src/server/recovery.js";',
   };
   expect(selectedFiles(plan(["src/server/Core.ts"], sources))).toEqual([
+    "src/server/sibling.test.ts",
     "tests/boundary/mcp/direct.test.ts",
+    "tests/boundary/mcp/encoded.test.ts",
     "tests/boundary/mcp/helper.test.ts",
     "tests/boundary/mcp/joined.test.ts",
     "tests/boundary/mcp/named.test.ts",
@@ -624,6 +779,33 @@ it("selects adapter and packaging tests for every owned bridge group and fails c
   );
 });
 
+it("selects ZIP64 consumer tests after a shared tail reader change", () => {
+  const reader = "src/resources/Zip64TailReader.ts";
+  const unitTest = "src/artifacts/Zip64TailReader.test.ts";
+  const consumerTests = [
+    "src/artifacts/Zip64TailCompatibility.test.ts",
+    "src/artifacts/ZipArtifactReader.test.ts",
+    "src/artifacts/ZipMemberRegion.test.ts",
+    "tests/acceptance/artifactZipLeadingBytes.test.ts",
+    "tests/acceptance/artifactZipOptionalZip64.test.ts",
+    "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
+    "tests/boundary/filesystem/zip64LeadingBytes.test.ts",
+    "tests/boundary/filesystem/zipArchiveContents.test.ts",
+    "tests/boundary/providers/desktopEmptyZip.test.ts",
+    "tests/boundary/providers/desktopZipComments.test.ts",
+    "tests/boundary/providers/desktopZipPython.test.ts",
+  ];
+  const sources = {
+    [reader]: "",
+    [unitTest]: 'import "../resources/Zip64TailReader.js";',
+    ...Object.fromEntries(consumerTests.map((path) => [path, ""])),
+    "tests/acceptance/unrelatedArtifact.test.ts": "",
+  };
+  expect(selectedFiles(plan([reader], sources))).toEqual(
+    [unitTest, ...consumerTests].toSorted(),
+  );
+});
+
 it("includes the declared integration test for managed pointer row changes", () => {
   const changed = "src/domain/managed/managedMemberPointers.ts";
   const direct = "src/dotnet/ManagedMemberPointerBudget.test.ts";
@@ -639,6 +821,45 @@ it("includes the declared integration test for managed pointer row changes", () 
   expectFullPlan(
     plan([changed], sources),
     `Missing test owner ${owner} for ${changed}`,
+  );
+});
+
+it.each([
+  "scripts/verify-example.mjs",
+  "scripts/lib/example.mjs",
+  "scripts/lib/example.js",
+  "scripts/lib/example.ts",
+])(
+  "includes the verifier CDP inventory when selecting tests for %s",
+  (path) => {
+    const inventory = "tests/evaluation/verifierCdpCommands.test.ts";
+    const consumer = "tests/boundary/filesystem/verifier.test.ts";
+    const sources = {
+      [inventory]: "",
+      [consumer]: `import "../../../${path}";`,
+      [path]: "",
+    };
+
+    expect(selectedFiles(plan([path], sources))).toEqual([consumer, inventory]);
+  },
+);
+
+it("preserves full selection and skips scripts outside the CDP inventory", () => {
+  const consumer = "tests/boundary/filesystem/verifier.test.ts";
+  const sources = {
+    "tests/evaluation/verifierCdpCommands.test.ts": "",
+    [consumer]: 'import "../../../scripts/lib/example.mts";',
+    "scripts/lib/example.mts": "",
+    "scripts/verify-unused.mjs": "",
+  };
+
+  expect(selectedFiles(plan(["scripts/lib/example.mts"], sources))).toEqual([
+    consumer,
+  ]);
+  expect(selectedFiles(plan([consumer], sources))).toEqual([consumer]);
+  expectFullPlan(
+    plan(["scripts/verify-unused.mjs"], sources),
+    "No test imports, names or sits beside a changed path",
   );
 });
 
