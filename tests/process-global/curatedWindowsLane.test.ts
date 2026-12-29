@@ -38,6 +38,7 @@ const workflowSchema = z.object({
             env: z
               .object({
                 REA_CI_WINDOWS_CURATED: z.string().optional(),
+                REA_WINDOWS_TYPECHECK_CACHE: z.string().optional(),
                 CI_CURATED_WINDOWS_SELECTION: z.string().optional(),
                 NODE_COMPILE_CACHE: z.string().optional(),
               })
@@ -52,6 +53,10 @@ const workflowSchema = z.object({
   ),
 });
 
+const curatedCommand = "node scripts/run-exact-tests.mjs ci-windows-curated ";
+const isWindowsTestRun = (run: string | undefined) =>
+  run?.startsWith(curatedCommand) || run?.startsWith("npx vitest run ");
+
 const explicitPaths = async (
   lane: "windows" | "focused",
 ): Promise<string[]> => {
@@ -62,7 +67,7 @@ const explicitPaths = async (
     lane === "windows"
       ? (workflow.jobs["windows-curated"]?.steps
           ?.map((step) => step.run)
-          .filter((value) => value?.includes("npx vitest run")) ?? [])
+          .filter(isWindowsTestRun) ?? [])
       : Object.values(workflow.jobs)
           .flatMap((job) => job.steps ?? [])
           .map((step) => step.run)
@@ -111,7 +116,7 @@ describe("curated Windows test lane", () => {
           }),
         }),
       })
-      .parse(await import(pathToFileURL("scripts/ci/scopes.mjs").href));
+      .parse(await import(pathToFileURL("scripts/ci/lanes.mjs").href));
     const named = [
       ...CI_LANES.package.paths,
       ...CI_LANES.package.earlyInputs,
@@ -177,7 +182,7 @@ describe("curated Windows test lane", () => {
     const curated = steps.findIndex(
       (step) =>
         step.run?.includes("src/windows/WindowsNativeLoader.test.ts") &&
-        step.run.includes("npx vitest run"),
+        step.run.startsWith(curatedCommand),
     );
     expect(build).toBeGreaterThanOrEqual(0);
     expect(boundary).toBeGreaterThan(build);
@@ -229,16 +234,17 @@ it("checks Windows source independently of the built runtime and native fixtures
       (step) =>
         step.run ===
         "node scripts/run-turbo.mjs run typecheck --cache-dir=.turbo/windows-typecheck",
-    )?.if,
-  ).toBe(compilerRow);
+    ),
+  ).toMatchObject({
+    if: compilerRow,
+    env: { REA_WINDOWS_TYPECHECK_CACHE: ".turbo/windows-typecheck" },
+  });
   expect(
     steps.find((step) => step.name === "Save Windows typecheck cache")?.if,
   ).toContain(
     "success() && matrix.suite == 'typecheck' && steps.npm-cache.outputs.can-save == 'true'",
   );
-  const vitestRuns = steps
-    .map((step) => step.run)
-    .filter((value) => value?.includes("npx vitest run"));
+  const vitestRuns = steps.map((step) => step.run).filter(isWindowsTestRun);
   expect(vitestRuns).toHaveLength(2);
   for (const run of vitestRuns) {
     expect(run).toContain(
@@ -335,8 +341,9 @@ it("schedules Windows capability, compiler, installed package, and portable chec
   expect(portableCommandSteps[0]?.run).toMatch(
     /\nif \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}.*\$report\.selectionPassed -is \[bool\] -and \$report\.selectionPassed.*'selection_passed=true' >> \$env:GITHUB_OUTPUT/su,
   );
+  expect(portableCommandSteps[0]?.run?.startsWith(curatedCommand)).toBe(true);
   expect(portableCommandSteps[0]?.run).toMatch(
-    /^npx vitest run .*\btests\/process-global\/portableCommand\.test\.ts\b/u,
+    /\btests\/process-global\/portableCommand\.test\.ts\b/u,
   );
   expect(portableCommandSteps[0]?.run).not.toMatch(
     /(?:^|\s)(?:-t|--testNamePattern|--tagsFilter)(?:[=\s]|$)/u,
